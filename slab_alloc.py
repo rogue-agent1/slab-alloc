@@ -1,47 +1,63 @@
 #!/usr/bin/env python3
-"""Slab Allocator — fixed-size object caching (Solaris/Linux kernel style)."""
+"""Slab allocator — kernel-style object caching."""
+import sys
 
 class Slab:
-    def __init__(self, obj_size, count):
+    def __init__(self, obj_size, count=32):
         self.obj_size = obj_size; self.count = count
-        self.memory = bytearray(obj_size * count)
-        self.free_list = list(range(count)); self.used = 0
+        self.objects = [None] * count; self.free_list = list(range(count))
+        self.used = 0
     def alloc(self):
         if not self.free_list: return None
-        idx = self.free_list.pop(); self.used += 1; return idx * self.obj_size
-    def free(self, offset):
-        idx = offset // self.obj_size
-        self.free_list.append(idx); self.used -= 1
-    def is_full(self): return not self.free_list
-    def is_empty(self): return self.used == 0
+        idx = self.free_list.pop(); self.objects[idx] = True; self.used += 1
+        return idx
+    def free(self, idx):
+        if 0 <= idx < self.count and self.objects[idx]:
+            self.objects[idx] = None; self.free_list.append(idx); self.used -= 1
+    @property
+    def full(self): return not self.free_list
+    @property
+    def empty(self): return self.used == 0
 
-class SlabAllocator:
-    def __init__(self, obj_size, slab_count=16):
-        self.obj_size = obj_size; self.slab_count = slab_count
-        self.slabs = [Slab(obj_size, slab_count)]
-        self.alloc_map = {}
+class SlabCache:
+    def __init__(self, name, obj_size, slab_count=32):
+        self.name = name; self.obj_size = obj_size; self.slab_count = slab_count
+        self.partial = []; self.full = []; self.empty_slabs = []
+        self.stats = {"allocs": 0, "frees": 0, "slabs_created": 0}
     def alloc(self):
-        for slab in self.slabs:
-            if not slab.is_full():
-                offset = slab.alloc()
-                self.alloc_map[id(slab), offset] = slab
-                return (id(slab), offset)
-        new_slab = Slab(self.obj_size, self.slab_count)
-        self.slabs.append(new_slab)
-        offset = new_slab.alloc()
-        self.alloc_map[id(new_slab), offset] = new_slab
-        return (id(new_slab), offset)
+        self.stats["allocs"] += 1
+        for slab in self.partial:
+            idx = slab.alloc()
+            if idx is not None:
+                if slab.full: self.partial.remove(slab); self.full.append(slab)
+                return (id(slab), idx)
+        if self.empty_slabs:
+            slab = self.empty_slabs.pop()
+        else:
+            slab = Slab(self.obj_size, self.slab_count); self.stats["slabs_created"] += 1
+        idx = slab.alloc(); self.partial.append(slab)
+        if slab.full: self.partial.remove(slab); self.full.append(slab)
+        return (id(slab), idx)
     def free(self, handle):
-        slab = self.alloc_map.pop(handle, None)
-        if slab: slab.free(handle[1])
-    def stats(self):
-        total = sum(s.count for s in self.slabs)
-        used = sum(s.used for s in self.slabs)
-        return {"slabs": len(self.slabs), "total_objects": total, "used": used, "free": total - used}
+        self.stats["frees"] += 1
+        slab_id, idx = handle
+        for lst in [self.full, self.partial]:
+            for slab in lst:
+                if id(slab) == slab_id:
+                    was_full = slab.full; slab.free(idx)
+                    if was_full: self.full.remove(slab); self.partial.append(slab)
+                    if slab.empty: self.partial.remove(slab); self.empty_slabs.append(slab)
+                    return
+    def show(self):
+        print(f"  {self.name}: partial={len(self.partial)}, full={len(self.full)}, "
+              f"empty={len(self.empty_slabs)}, {self.stats}")
 
 if __name__ == "__main__":
-    sa = SlabAllocator(obj_size=64, slab_count=4)
-    handles = [sa.alloc() for _ in range(6)]
-    print(f"Allocated 6 objects: {sa.stats()}")
-    sa.free(handles[0]); sa.free(handles[2])
-    print(f"After 2 frees: {sa.stats()}")
+    cache = SlabCache("task_struct", 256, slab_count=16)
+    handles = []
+    for i in range(50): handles.append(cache.alloc())
+    print("After 50 allocs:"); cache.show()
+    for h in handles[:30]: cache.free(h)
+    print("After freeing 30:"); cache.show()
+    for i in range(20): handles.append(cache.alloc())
+    print("After 20 more allocs:"); cache.show()
